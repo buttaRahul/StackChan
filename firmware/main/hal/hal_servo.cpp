@@ -9,6 +9,8 @@
 #include <smooth_ui_toolkit.hpp>
 #include <mooncake_log.h>
 #include <settings.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 using namespace smooth_ui_toolkit;
 using namespace stackchan::motion;
@@ -332,7 +334,13 @@ void Hal::servo_init()
 {
     mclog::tagInfo("HAL-Servo", "init");
 
-    _scs_bus.begin(UART_NUM_1, 1000000, 6, 7);
+    // PebbleRobo "Lite body" (M5Stack CoreS3): the servo bus is on TX=GPIO18 RX=GPIO17,
+    // NOT the full-body default of TX6/RX7. Confirmed from the stock Pebble boot log
+    // ("[HAL-Servo] servo bus UART1 @1000000, TX GPIO18 RX GPIO17") and verified working
+    // on our custom xiaozhi build. The Lite body also has no PY32, so the servo supply is
+    // hardwired on (no VM-EN enable needed). yaw ID=1, pitch ID=2 unchanged.
+    _scs_bus.begin(UART_NUM_1, 1000000, 18, 17);
+    vTaskDelay(pdMS_TO_TICKS(250));  // let the servos finish powering up before we talk to them
 
     ServoConfig_t yaw_servo_config;
     yaw_servo_config.id                     = 1;
@@ -346,7 +354,14 @@ void Hal::servo_init()
     ServoConfig_t pitch_servo_config;
     pitch_servo_config.id                     = 2;
     pitch_servo_config.defaultZeroPos         = 620;
-    pitch_servo_config.angleLimit             = Vector2i(30, 870);
+    // Pitch range. The earlier "stall/overload" symptom turned out to be a LOOSE SERVO
+    // CONNECTION (reseating fixed it), not over-travel -- so the tight (30,250) cap was
+    // unnecessary and over-restricted vertical motion. Opened back up toward the stock
+    // limit (870). Kept a margin below the absolute max because this unit's position reads
+    // fail (-1), so the firmware's stall protection can't see a genuine mechanical stop if
+    // the top few degrees ever hit one. Raise to 870 for full range if the head doesn't
+    // strain at the top. 720 -> raw ~850 (vs stock zero 620, up-stop ~898); still a margin.
+    pitch_servo_config.angleLimit             = Vector2i(30, 720);
     pitch_servo_config.rawPosLimit            = Vector2i(0, 1000);
     pitch_servo_config.settingNs              = "servo";
     pitch_servo_config.settingZeroPositionKey = "zero_pos_2";
@@ -356,6 +371,17 @@ void Hal::servo_init()
     auto pitch_servo = std::make_unique<ScsServo>(pitch_servo_config);
     auto motion      = std::make_unique<Motion>(std::move(yaw_servo), std::move(pitch_servo));
     motion->init();
+
+    // The head motors kept "stopping and never moving again" (dance + idle) once at rest:
+    // Servo::init() ends by DISABLING torque, auto-torque-release can disable it on rest,
+    // and NOTHING re-enables torque before a move -> the firmware keeps sending position
+    // writes (we can see the target angles animate in the logs) but a torque-off servo
+    // ignores them, so the head stays dead. Force a known-good writable state here:
+    //   1) position mode (in case a servo latched into PWM mode from rotate()),
+    //   2) torque ON, and keep it on by disabling auto-torque-release (see hal.cpp).
+    _scs_bus.SwitchMode(1, 0);  // 0 = position mode
+    _scs_bus.SwitchMode(2, 0);
+    motion->setTorqueEnabled(true);
 
     GetStackChan().attachMotion(std::move(motion));
 }

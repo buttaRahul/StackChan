@@ -8,6 +8,7 @@
 #include <esp_err.h>
 #include <esp_lvgl_port.h>
 #include <esp_psram.h>
+#include <esp_heap_caps.h>
 #include <vector>
 #include <cstring>
 #include <src/misc/cache/lv_cache.h>
@@ -256,13 +257,13 @@ void StackChanAvatarDisplay::SetupUI()
     avatar->getPanel()->onClick().connect([]() {
         static uint32_t last_toggle_tick = 0;
         const uint32_t now               = GetHAL().millis();
-        if (last_toggle_tick != 0 && now - last_toggle_tick < 2000) {
+        if (last_toggle_tick != 0 && now - last_toggle_tick < 600) {
             return;
         }
 
         if (hal_bridge::is_xiaozhi_ready()) {
             last_toggle_tick = now;
-            hal_bridge::toggle_xiaozhi_chat_state();
+            hal_bridge::xiaozhi_toggle_listen();
         }
     });
 
@@ -272,10 +273,37 @@ void StackChanAvatarDisplay::SetupUI()
     stackchan.addModifier(std::make_unique<HeadPetModifier>());
     stackchan.addModifier(std::make_unique<ImuEventModifier>());
 
+    // --- CRT scanline overlay, drawn on top of the whole face ---
+    {
+        static lv_obj_t* scan_canvas = nullptr;
+        if (!scan_canvas) {
+            uint8_t* scan_buf =
+                (uint8_t*)heap_caps_malloc(320 * 240 * 4, MALLOC_CAP_SPIRAM);
+            if (scan_buf) {
+                scan_canvas = lv_canvas_create(lv_screen_active());
+                lv_canvas_set_buffer(scan_canvas, scan_buf, 320, 240, LV_COLOR_FORMAT_ARGB8888);
+                lv_obj_align(scan_canvas, LV_ALIGN_CENTER, 0, 0);
+                lv_obj_remove_flag(scan_canvas, LV_OBJ_FLAG_CLICKABLE);
+                lv_canvas_fill_bg(scan_canvas, lv_color_black(), LV_OPA_TRANSP);
+                for (int y = 0; y < 240; y += 3) {
+                    for (int x = 0; x < 320; x++) {
+                        lv_canvas_set_px(scan_canvas, x, y, lv_color_black(), 50);
+                    }
+                }
+                lv_obj_move_foreground(scan_canvas);
+            } else {
+                ESP_LOGW(TAG, "scanline canvas alloc failed");
+            }
+        }
+    }
+
     preview_image_ = lv_image_create(lv_screen_active());
     lv_obj_set_size(preview_image_, 320, 240);
     lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, 0);
     lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
+
+    // Tap-to-talk mic button (topmost, bottom-centre)
+    CreateMicButton();
 
     // GetHAL().startStackChanAutoUpdate(24);
 
@@ -295,6 +323,76 @@ void StackChanAvatarDisplay::LvglLock()
 void StackChanAvatarDisplay::LvglUnlock()
 {
     Unlock();
+}
+
+// Draw a small mic icon from primitives (no font dependency) inside a round,
+// tappable button at the bottom of the screen.
+void StackChanAvatarDisplay::CreateMicButton()
+{
+    lv_obj_t* scr = lv_screen_active();
+
+    mic_button_ = lv_obj_create(scr);
+    lv_obj_set_size(mic_button_, 46, 46);
+    lv_obj_align(mic_button_, LV_ALIGN_BOTTOM_MID, 0, -16);
+    lv_obj_set_style_radius(mic_button_, 23, 0);
+    lv_obj_set_style_bg_color(mic_button_, lv_color_hex(0x10131A), 0);
+    lv_obj_set_style_bg_opa(mic_button_, LV_OPA_60, 0);
+    lv_obj_set_style_border_color(mic_button_, lv_color_hex(0x00E6FF), 0);
+    lv_obj_set_style_border_width(mic_button_, 2, 0);
+    lv_obj_set_style_pad_all(mic_button_, 0, 0);
+    lv_obj_remove_flag(mic_button_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(mic_button_, LV_OBJ_FLAG_CLICKABLE);
+
+    auto make_part = [](lv_obj_t* parent, int w, int h, int dy, int radius) {
+        lv_obj_t* p = lv_obj_create(parent);
+        lv_obj_set_size(p, w, h);
+        lv_obj_align(p, LV_ALIGN_CENTER, 0, dy);
+        lv_obj_set_style_radius(p, radius, 0);
+        lv_obj_set_style_bg_color(p, lv_color_hex(0x00E6FF), 0);
+        lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(p, 0, 0);
+        lv_obj_set_style_pad_all(p, 0, 0);
+        lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(p, LV_OBJ_FLAG_CLICKABLE);
+        return p;
+    };
+    make_part(mic_button_, 12, 18, -4, 6);  // mic body (capsule)
+    make_part(mic_button_, 3, 6, 9, 0);      // stand
+    make_part(mic_button_, 16, 3, 13, 1);    // base
+
+    lv_obj_add_event_cb(
+        mic_button_,
+        [](lv_event_t* e) {
+            static uint32_t last = 0;
+            uint32_t now         = GetHAL().millis();
+            if (last != 0 && now - last < 600) {
+                return;
+            }
+            if (hal_bridge::is_xiaozhi_ready()) {
+                last = now;
+                hal_bridge::xiaozhi_toggle_listen();
+            }
+        },
+        LV_EVENT_CLICKED, nullptr);
+
+    lv_obj_move_foreground(mic_button_);
+}
+
+// Red/filled while listening, dim cyan outline when idle.
+void StackChanAvatarDisplay::SetMicButtonActive(bool active)
+{
+    if (!mic_button_) {
+        return;
+    }
+    if (active) {
+        lv_obj_set_style_bg_color(mic_button_, lv_color_hex(0xFF3B4E), 0);
+        lv_obj_set_style_bg_opa(mic_button_, LV_OPA_80, 0);
+        lv_obj_set_style_border_color(mic_button_, lv_color_hex(0xFF8A94), 0);
+    } else {
+        lv_obj_set_style_bg_color(mic_button_, lv_color_hex(0x10131A), 0);
+        lv_obj_set_style_bg_opa(mic_button_, LV_OPA_60, 0);
+        lv_obj_set_style_border_color(mic_button_, lv_color_hex(0x00E6FF), 0);
+    }
 }
 
 void StackChanAvatarDisplay::CreateIdleMotionModifier()
@@ -364,8 +462,20 @@ void StackChanAvatarDisplay::SetEmotion(const char* emotion)
         auto& motion = GetStackChan().motion();
         motion.pitchServo().moveWithSpeed(0, 80);
 
-    } else if (strcmp(emotion, "doubtful") == 0) {
+    } else if (strcmp(emotion, "doubtful") == 0 || strcmp(emotion, "thinking") == 0 ||
+               strcmp(emotion, "confused") == 0 || strcmp(emotion, "embarrassed") == 0) {
         avatar.setEmotion(Emotion::Doubt);
+    } else if (strcmp(emotion, "funny") == 0 || strcmp(emotion, "silly") == 0 ||
+               strcmp(emotion, "delicious") == 0 || strcmp(emotion, "relaxed") == 0) {
+        avatar.setEmotion(Emotion::Happy);
+    } else if (strcmp(emotion, "surprised") == 0 || strcmp(emotion, "shocked") == 0) {
+        avatar.setEmotion(Emotion::Surprised);
+    } else if (strcmp(emotion, "cool") == 0 || strcmp(emotion, "confident") == 0) {
+        avatar.setEmotion(Emotion::Cool);
+    } else if (strcmp(emotion, "loving") == 0 || strcmp(emotion, "kissy") == 0) {
+        avatar.setEmotion(Emotion::Love);
+    } else if (strcmp(emotion, "winking") == 0) {
+        avatar.setEmotion(Emotion::Wink);
     } else {
         ESP_LOGW(TAG, "Unknown emotion: %s, using NEUTRAL", emotion);
         avatar.setEmotion(Emotion::Neutral);
@@ -503,8 +613,13 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
             speaking_modifier_id_ = -1;
         }
 
+        // Keep the robot lively while waiting for the user (mic open between turns),
+        // not frozen. Idle motion/expression runs here too, gated with is_idle below.
+        is_listening = true;
+
         GetHAL().setRgbColor(0, 0, 50, 0);
         GetHAL().refreshRgb();
+        SetMicButtonActive(true);
 
     } else if (strcmp(status, Lang::Strings::STANDBY) == 0) {
         _is_xiaozhi_ready = true;
@@ -520,6 +635,7 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
 
         GetHAL().setRgbColor(0, 0, 0, 0);
         GetHAL().refreshRgb();
+        SetMicButtonActive(false);
 
     } else if (strcmp(status, Lang::Strings::SPEAKING) == 0) {
         if (speaking_modifier_id_ < 0) {
@@ -528,12 +644,15 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
 
         GetHAL().setRgbColor(0, 0, 0, 50);
         GetHAL().refreshRgb();
+        SetMicButtonActive(false);
     } else {
         avatar.setSpeech(status);
     }
 
-    if (is_idle) {
-        // Start idle motion
+    if (is_idle || is_listening) {
+        // Start idle motion (both STANDBY and LISTENING, so it never sits frozen
+        // between turns). SPEAKING is excluded so idle moves don't fight the head
+        // tools (set_head_angles / dance) or the speaking animation.
         ESP_LOGW(TAG, "Start idle motion");
         if (idle_motion_modifier_id_ < 0) {
             if (idle_motion_level_ > 0) {
@@ -542,7 +661,8 @@ void StackChanAvatarDisplay::SetStatus(const char* status)
             idle_expression_modifier_id_ = stackchan.addModifier(std::make_unique<IdleExpressionModifier>());
         }
 
-        _is_xiaozhi_idle = true;
+        // Only true standby counts as "xiaozhi idle" for the rest of the system.
+        _is_xiaozhi_idle = is_idle;
     } else {
         // Stop idle motion
         ESP_LOGW(TAG, "Stop idle motion");

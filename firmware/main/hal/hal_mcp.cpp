@@ -7,6 +7,7 @@
 #include <mooncake_log.h>
 #include <mcp_server.h>
 #include <stackchan/stackchan.h>
+#include <stackchan/modifiers/dance.h>
 #include <apps/common/common.h>
 
 using namespace stackchan;
@@ -146,4 +147,64 @@ void Hal::xiaozhi_mcp_init()
                            tools::stop_reminder(id);
                            return true;
                        });
+
+    mclog::tagInfo(_tag, "add robot.dance tool");
+    mcp_server.AddTool(
+        "self.robot.dance",
+        "Make the robot perform a short physical dance by moving its head and changing its facial "
+        "expression. Use this whenever the user asks you to dance, celebrate, bust a move, or show a "
+        "little performance. Do NOT reply with code or describe the moves in text - just call this tool, "
+        "then say something short and cheerful out loud. "
+        "style options: \"happy\" (sway side to side, smiling), \"robot\" (stiff robotic head moves), "
+        "\"panic\" (fast surprised shaking), \"look_around\" (slow scan of the room), "
+        "\"nod\" (nod head up/down to say yes/agree), \"shake\" (shake head left/right to say no/disagree). "
+        "Use \"nod\" whenever you agree or say yes, and \"shake\" whenever you disagree or say no. "
+        "Defaults to happy. The dance plays on the robot and this returns immediately.",
+        PropertyList({Property("style", kPropertyTypeString, std::string("happy"))}),
+        [this](const PropertyList& properties) -> ReturnValue {
+            std::string style = properties["style"].value<std::string>();
+            mclog::tagInfo(_tag, "dance: style={}", style);
+
+            // Build a longer, varied routine from the proven-safe presets so it reads as a
+            // real dance (the single presets barely move). KeyframeSequence == vector<Keyframe>.
+            animation::KeyframeSequence seq;
+            auto append = [&](const animation::KeyframeSequence& s) { seq.insert(seq.end(), s.begin(), s.end()); };
+
+            // Mix sways (Happy), sharp moves (Robot), and big up/down/side sweeps
+            // (LookAround) so the routine uses the full head range, not just a wiggle.
+            if (style == "robot") {
+                append(DanceModifier::Robot);
+                append(DanceModifier::LookAround);
+                append(DanceModifier::Robot);
+            } else if (style == "panic") {
+                append(DanceModifier::Panic);
+                append(DanceModifier::LookAround);
+                append(DanceModifier::Panic);
+            } else if (style == "look_around" || style == "lookaround") {
+                append(DanceModifier::LookAround);
+                append(DanceModifier::LookAround);
+            } else if (style == "nod" || style == "yes") {
+                append(DanceModifier::Nod);
+            } else if (style == "shake" || style == "no") {
+                append(DanceModifier::Shake);
+            } else {  // "happy" / default: a full little performance
+                append(DanceModifier::Happy);
+                append(DanceModifier::LookAround);
+                append(DanceModifier::Robot);
+                append(DanceModifier::Happy);
+            }
+
+            LvglLockGuard lock;
+            auto& stackchan = GetStackChan();
+
+            // Replace any still-running dance instead of stacking a second one on top
+            // (stacked dances fight each other and glitch the face).
+            static int s_dance_id = -1;
+            if (s_dance_id >= 0) {
+                stackchan.removeModifier(s_dance_id);
+            }
+            s_dance_id = stackchan.addModifier(std::make_unique<DanceModifier>(std::move(seq)));
+
+            return true;
+        });
 }

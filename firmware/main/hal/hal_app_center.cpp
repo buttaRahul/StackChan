@@ -10,6 +10,9 @@
 #include <memory>
 #include <board.h>
 #include <cJSON.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <nvs.h>
 
 static const std::string_view _tag = "HAL-AppCenter";
 
@@ -121,7 +124,34 @@ static void ota_callback(int progress)
 
 void Hal::launchApp(std::string_view url, std::function<void(int)> onProgress)
 {
-    mclog::tagInfo(_tag, "launching app from url: {}", url);
     _on_progress = onProgress;
+
+    // Flash cache: if this exact app is already in the spare OTA slot (from a
+    // previous install), boot it directly instead of downloading it again.
+    {
+        char cached[256] = {0};
+        size_t len = sizeof(cached);
+        nvs_handle_t h;
+        bool hit = false;
+        if (nvs_open("app_cache", NVS_READONLY, &h) == ESP_OK) {
+            if (nvs_get_str(h, "url", cached, &len) == ESP_OK) {
+                hit = (url == std::string_view(cached));
+            }
+            nvs_close(h);
+        }
+        if (hit) {
+            const esp_partition_t* next = esp_ota_get_next_update_partition(NULL);
+            if (next && esp_ota_set_boot_partition(next) == ESP_OK) {
+                mclog::tagInfo(_tag, "app already cached in spare slot; booting without download");
+                if (onProgress) {
+                    onProgress(100);
+                }
+                esp_restart();
+            }
+            mclog::tagWarn(_tag, "cached boot failed; falling back to download");
+        }
+    }
+
+    mclog::tagInfo(_tag, "launching app from url: {}", url);
     start_ota_update(url.data(), ota_callback);
 }

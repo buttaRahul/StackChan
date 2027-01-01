@@ -8,6 +8,9 @@
 #include <mooncake_log.h>
 #include <nvs_flash.h>
 
+#include "stackchan/song/song_detector.h"
+#include "stackchan/face/face_tracker.h"
+
 static std::unique_ptr<Hal> _hal_instance;
 static const std::string_view _tag = "HAL";
 
@@ -40,6 +43,14 @@ void Hal::init()
     imu_init();
     servo_init();
     lvgl_init();
+
+    // On-device music detector (phase 1: validate TFLite-Micro interpreter).
+    song::Start();
+
+    // On-device camera face tracking (runs only while idle; gated below).
+    // TEMP DISABLED: head tracking kept in the tree but not started, so the robot
+    // behaves as it did before tracking. Re-enable face::Start()/face::SetActive() to resume.
+    // face::Start();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -159,6 +170,15 @@ static void _stackchan_update_task(void* param)
 
         GetStackChan().update();
 
+        // Pause the heavy detector while a conversation is active so it never contends
+        // with the audio pipeline (CPU / PSRAM), then auto-dance when it hears music.
+        bool idle = hal_bridge::is_xiaozhi_idle();
+        song::SetActive(idle);
+        // face::SetActive(idle);  // TEMP DISABLED with face::Start() above
+        if (idle) {
+            song::PollDanceTrigger();
+        }
+
         if (!hal_bridge::is_xiaozhi_ready()) {
             continue;
         }
@@ -182,7 +202,11 @@ void Hal::startXiaozhi()
 
     auto& motion = GetStackChan().motion();
     motion.setAutoAngleSyncEnabled(true);
-    motion.setAutoTorqueReleaseEnabled(true);
+    // Keep torque engaged for the whole session. Auto-release turned the head motors limp
+    // on rest and nothing re-enabled torque, so dance/idle "stopped and never moved again".
+    // Holding torque trades a little extra power/heat for reliable, always-responsive motion.
+    motion.setAutoTorqueReleaseEnabled(false);
+    motion.setTorqueEnabled(true);
 
     // Setup reminder handler
     tools::on_reminder_triggered().clear();

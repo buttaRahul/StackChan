@@ -20,7 +20,9 @@ struct FeatureKeyframe {
     uitk::Vector2i position;
     int rotation;
     int weight;
-    int size;
+    int size = 0;  // MUST default-init: the 4-arg ctor below doesn't set it, and the
+                   // redesigned eyes feed `size` into their breathing scale — uninitialized
+                   // garbage here blew the eye up into a big square during dances.
 
     FeatureKeyframe(int x = 0, int y = 0, int rotation = 0, int weight = 0)
         : position(x, y), rotation(rotation), weight(weight)

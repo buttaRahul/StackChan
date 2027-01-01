@@ -1,0 +1,20 @@
+{
+  "classes": [
+    "music",
+    "speech",
+    "other"
+  ],
+  "sample_rate": 16000,
+  "window_samples": 16000,
+  "n_fft": 512,
+  "hop_length": 320,
+  "n_mels": 32,
+  "fmin": 20,
+  "fmax": 8000,
+  "n_frames": 49,
+  "input_scale": 0.05416669324040413,
+  "input_zero_point": -5,
+  "output_scale": 0.00390625,
+  "output_zero_point": -128,
+  "tflite_bytes": 26312
+}

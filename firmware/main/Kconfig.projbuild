@@ -9,6 +9,14 @@ config STACKCHAN_SERVER_URL
         /stackChan/apps and /stackChan/ws from this base. Override in your
         sdkconfig.defaults.local to point at a self-hosted deployment.
 
+config STACKCHAN_FACE_TRACK
+    bool "Enable camera face tracking"
+    default y
+    help
+        Build the on-device face-tracking feature: the camera finds a face with
+        the esp-dl pretrained detector and the head turns to keep it centred,
+        while the robot is idle. Disable to compile it out entirely.
+
 endmenu
 
 menu "Xiaozhi Assistant"

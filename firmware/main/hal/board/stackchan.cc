@@ -448,9 +448,11 @@ private:
     {
         xiaozhi_config_ = hal_bridge::get_xiaozhi_config();
 
-        const int seconds_to_shutdown = xiaozhi_config_.idleShutdownTimeSeconds > 0
-                                            ? static_cast<int>(xiaozhi_config_.idleShutdownTimeSeconds)
-                                            : -1;
+        // Permanent desk robot, always on USB: disable idle auto power-off entirely.
+        // (Previously honored idleShutdownTimeSeconds. On a laptop/PC USB port the
+        // battery can read as discharging under load, which re-armed the 10-min
+        // pmic_->PowerOff() even with allow_shutdown_when_charging off.)
+        const int seconds_to_shutdown = -1;
         const int seconds_to_sleep    = seconds_to_shutdown == -1
                                             ? kPowerSaveSleepDelaySeconds
                                             : std::min(kPowerSaveSleepDelaySeconds, seconds_to_shutdown);
@@ -704,6 +706,12 @@ public:
                                             AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS,
                                             AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN, AUDIO_CODEC_AW88298_ADDR,
                                             AUDIO_CODEC_ES7210_ADDR, AUDIO_INPUT_REFERENCE, 60.0f);
+        // Start at max software volume (user asked for 100); applies to both voice and USB-speaker modes.
+        static bool _vol_maxed = [&]() {
+            audio_codec.SetOutputVolume(100);
+            return true;
+        }();
+        (void)_vol_maxed;
         return &audio_codec;
     }
 
@@ -850,4 +858,26 @@ void hal_bridge::toggle_xiaozhi_chat_state()
         return;
     }
     app.ToggleChatState();
+}
+
+// Single-turn tap-to-talk: tap once to start listening (manual-stop mode),
+// tap again to stop -> the engine processes the utterance and answers, then
+// returns to idle. Avoids the continuous/realtime listening default.
+void hal_bridge::xiaozhi_toggle_listen()
+{
+    auto& app  = Application::GetInstance();
+    auto state = app.GetDeviceState();
+
+    if (state == kDeviceStateStarting || state == kDeviceStateConnecting ||
+        state == kDeviceStateActivating) {
+        return;
+    }
+
+    if (state == kDeviceStateIdle) {
+        app.StartListening();  // opens channel in kListeningModeManualStop
+    } else if (state == kDeviceStateListening) {
+        app.StopListening();   // stop + process -> answer -> idle
+    } else if (state == kDeviceStateSpeaking) {
+        app.ToggleChatState(); // abort the current reply
+    }
 }

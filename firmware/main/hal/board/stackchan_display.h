@@ -25,7 +25,11 @@ private:
     esp_timer_handle_t preview_timer_                = nullptr;
     std::unique_ptr<LvglImage> preview_image_cached_ = nullptr;
 
+    lv_obj_t* mic_button_ = nullptr;  // tap-to-talk button (bottom of avatar screen)
+
     void CreateIdleMotionModifier();
+    void CreateMicButton();
+    void SetMicButtonActive(bool active);
 
 protected:
     virtual bool Lock(int timeout_ms = 0) override;

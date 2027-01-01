@@ -16,6 +16,7 @@
 #include "esp_ota_ops.h"
 #include "esp_http_client.h"
 #include "esp_https_ota.h"
+#include "nvs.h"
 #include "string.h"
 #ifdef CONFIG_EXAMPLE_USE_CERT_BUNDLE
 #include "esp_crt_bundle.h"
@@ -24,6 +25,24 @@
 static const char *TAG = "ota";
 
 #define OTA_URL_SIZE 256
+
+// Remember which app URL was last successfully flashed into the spare OTA slot,
+// so the App Center can re-launch it without downloading again.
+#define APP_CACHE_NS  "app_cache"
+#define APP_CACHE_KEY "url"
+
+static void ota_save_installed_app_url(const char *url)
+{
+    if (url == NULL) {
+        return;
+    }
+    nvs_handle_t h;
+    if (nvs_open(APP_CACHE_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_str(h, APP_CACHE_KEY, url);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
 
 const char *server_cert_pem_start =
     "-----BEGIN CERTIFICATE-----\n"
@@ -185,6 +204,7 @@ void start_ota_update(const char *url, void (*on_progress)(int progress))
     esp_err_t ret = my_esp_https_ota(&ota_config, on_progress);
     if (ret == ESP_OK) {
         ESP_LOGI(TAG, "OTA Succeed, Rebooting...");
+        ota_save_installed_app_url(url);  // cache: this app now lives in the spare slot
         esp_restart();
     } else {
         ESP_LOGE(TAG, "Firmware upgrade failed");
