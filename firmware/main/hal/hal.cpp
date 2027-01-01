@@ -7,6 +7,7 @@
 #include <memory>
 #include <mooncake_log.h>
 #include <nvs_flash.h>
+#include <stackchan/song/song_detector.h>
 
 #include "stackchan/song/song_detector.h"
 #include "stackchan/face/face_tracker.h"
@@ -44,7 +45,7 @@ void Hal::init()
     servo_init();
     lvgl_init();
 
-    // On-device music detector (phase 1: validate TFLite-Micro interpreter).
+    // Start the song-reactive dance detector (no-op unless enabled in Kconfig).
     song::Start();
 
     // On-device camera face tracking (runs only while idle; gated below).
@@ -171,11 +172,12 @@ static void _stackchan_update_task(void* param)
         GetStackChan().update();
 
         // Pause the heavy detector while a conversation is active so it never contends
-        // with the audio pipeline (CPU / PSRAM), then auto-dance when it hears music.
-        bool idle = hal_bridge::is_xiaozhi_idle();
-        song::SetActive(idle);
-        // face::SetActive(idle);  // TEMP DISABLED with face::Start() above
-        if (idle) {
+        // with the audio pipeline (CPU / PSRAM), then launch a music-triggered dance only
+        // while idle. Holds the LVGL lock; no-op unless the detector is enabled in Kconfig.
+        bool song_idle = hal_bridge::is_xiaozhi_idle();
+        song::SetActive(song_idle);
+        // face::SetActive(song_idle);  // TEMP DISABLED with face::Start() (see init above)
+        if (song_idle) {
             song::PollDanceTrigger();
         }
 

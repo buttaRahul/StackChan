@@ -1,17 +1,21 @@
-// On-device music detector: taps the mic PCM feed, computes a log-mel spectrogram
-// (bit-matched to training), runs a tiny int8 TFLite-Micro model, and fires a dance
-// when it hears sustained music.
+// On-device song-reactive dance: taps the mic PCM feed, computes a log-mel spectrogram
+// (bit-matched to the training pipeline), runs a tiny int8 TFLite-Micro classifier, and
+// fires a dance (plus a happy face and on-screen music notes) when it hears music.
+//
+// The whole module compiles to nothing unless CONFIG_STACKCHAN_SONG_DETECTOR is enabled
+// (see main/Kconfig.projbuild); the header provides no-op stubs when it is off.
 #include "stackchan/song/song_detector.h"
+
+#if CONFIG_STACKCHAN_SONG_DETECTOR
 
 #include <atomic>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <memory>
 
-// Set to 1 to stream each window's int8 feature map over serial for collecting a
-// real-device training set ("SFEAT <csv>" lines). Keep 0 for normal/production builds.
-#define SONG_RECORD 0
+#if CONFIG_STACKCHAN_SONG_RECORD
+#include <cstdio>
+#endif
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -33,7 +37,9 @@
 #include "stackchan/song/song_features.h"
 #include "stackchan/song/song_features_data.h"
 #include "stackchan/song/song_model_data.h"
+#if CONFIG_STACKCHAN_SONG_SELFTEST
 #include "stackchan/song/song_test_vectors.h"
+#endif
 
 namespace song {
 
@@ -47,16 +53,14 @@ static const char* kClassNames[kNumClasses] = {"music", "speech", "other"};
 // Real-room music is detected only intermittently (lots of windows read "other"), so we
 // vote on the MUSIC class *score* over a sliding window rather than requiring argmax=music
 // on consecutive windows. A window is "music-ish" if its music score clears kMusicScore.
-static constexpr int kMusicScore = 170;       // music class score (0..256) for a music-ish window
-// Music must also win its own argmax by a clear margin over BOTH other classes, so a
-// noise- or speech-dominated window with a middling music score can't count as music-ish.
-static constexpr int kMusicMargin = 40;       // score points music must lead speech AND other by
+static constexpr int kMusicScore = 120;       // music class score (0..256) for a music-ish window
 static constexpr int kVoteWin = 6;            // sliding window length (6 * 500ms = 3s)
-static constexpr int kVotesToFire = 4;        // music-ish windows within the sliding window -> dance
+static constexpr int kVotesToFire = 3;        // music-ish windows within the sliding window -> dance
 // Energy gate: per-window standardization amplifies a quiet room's mic noise into a
 // full-scale spectrum the model can mistake for music. A window below this RMS (raw int16
-// level) can't be real music, so it never counts toward a trigger. Calibrated from the log.
-static constexpr int kMinRms = 200;
+// level) can't be real music, so it never counts toward a trigger. This level is mic-gain
+// specific, so it is exposed via Kconfig (CONFIG_STACKCHAN_SONG_MIN_RMS).
+static constexpr int kMinRms = CONFIG_STACKCHAN_SONG_MIN_RMS;
 static constexpr int kPeriodMs = 500;         // how often we classify
 static constexpr int kCooldownMs = 15000;     // min gap between auto-dances
 static constexpr uint32_t kDanceMs = 8000;    // dance + happy face + notes duration
@@ -164,11 +168,13 @@ static int Classify(const int8_t* feat, int* conf_out) {
     return best;
 }
 
+#if CONFIG_STACKCHAN_SONG_SELFTEST
 bool RunSelfTest() {
     if (!BuildInterpreter()) return false;
 
-    // Validate the on-device feature extractor matches the PC pipeline, then the
-    // model's verdict, using the embedded test vectors (tone, chord, real music).
+    // Validate the on-device feature extractor matches the PC pipeline bit-for-bit, then
+    // that the model still works, using the embedded test vectors (tone, chord, music).
+    bool ok = true;
     for (int v = 0; v < SONG_TV_COUNT; ++v) {
         if (!ExtractFeatures(g_song_tv_pcm[v], s_feat)) { ESP_LOGE(TAG, "extract failed"); return false; }
         int maxdiff = 0, ndiff = 0;
@@ -181,37 +187,63 @@ bool RunSelfTest() {
         int conf = 0, cls = Classify(s_feat, &conf);
         ESP_LOGI(TAG, "TV[%d] feat int8 maxdiff=%d ndiff=%d/%d -> %s (conf %d/256)", v, maxdiff,
                  ndiff, SONG_TV_FEAT, cls >= 0 ? kClassNames[cls] : "?", conf);
+        // Feature parity must be exact.
+        if (maxdiff != 0) { ESP_LOGE(TAG, "TV[%d] feature parity FAILED (maxdiff=%d)", v, maxdiff); ok = false; }
+        // The real-music vector must classify as music, or the model/feature path is broken.
+        if (v == SONG_TV_MUSIC_IDX && cls != CLS_MUSIC) {
+            ESP_LOGE(TAG, "TV[%d] music vector classified as %s, expected music", v,
+                     cls >= 0 ? kClassNames[cls] : "?");
+            ok = false;
+        }
     }
-    ESP_LOGI(TAG, "selftest done (expect TV[last]=music, tiny feat diff)");
-    return true;
+    return ok;
 }
+#else
+bool RunSelfTest() { return true; }  // self-test + embedded vectors compiled out
+#endif
 
-void Feed(const int16_t* samples, size_t count) {
+void Feed(const int16_t* samples, size_t count, int channels) {
     if (!s_ring || !s_ring_mux) return;
+    if (channels < 1) channels = 1;
+    // The source may be interleaved (e.g. CoreS3 captures mic + AEC reference, so
+    // input_channels()==2). Keep only channel 0 (the mic) so the ring is always 16 kHz
+    // mono, matching the training pipeline. No allocation; runs on the audio task.
+    const size_t n = count / (size_t)channels;
     if (xSemaphoreTake(s_ring_mux, 0) != pdTRUE) return;  // never block the audio task
-    for (size_t i = 0; i < count; ++i) {
-        s_ring[s_ring_wpos] = samples[i];
+    for (size_t i = 0; i < n; ++i) {
+        s_ring[s_ring_wpos] = samples[i * (size_t)channels];
         s_ring_wpos = (s_ring_wpos + 1) % kRingCap;
         if (s_ring_count < kRingCap) s_ring_count++;
     }
-    s_ring_total += (uint32_t)count;  // lets the detector tell fresh audio from a stalled feed
+    s_ring_total += (uint32_t)n;  // lets the detector tell fresh audio from a stalled feed
     xSemaphoreGive(s_ring_mux);
 }
 
-// Running count of samples ever Fed. Lets the detector reset its fresh-audio mark while
-// paused without copying a window.
-static uint32_t RingTotal() {
+// Capture the actual resume boundary under the same lock as Feed(). A pause and
+// resume can both occur between two detector polls.
+static uint32_t s_session = 0;
+static uint32_t s_resume_total = 0;
+
+void SetActive(bool active) {
+    if (active == s_active.load()) return;
+    if (!s_ring_mux) { s_active.store(active); return; }
     xSemaphoreTake(s_ring_mux, portMAX_DELAY);
-    uint32_t t = s_ring_total;
+    if (active) {
+        ++s_session;
+        s_resume_total = s_ring_total;
+    } else {
+        s_want_dance.store(false);
+    }
+    s_active.store(active);
     xSemaphoreGive(s_ring_mux);
-    return t;
 }
 
 // Copy the latest 1 s of audio (oldest..newest) into s_window. Returns false if <1s buffered.
-static bool SnapshotWindow(uint32_t* total_out) {
+// Also reports the running total of samples ever Fed, so the caller can require fresh audio.
+static bool SnapshotWindow(uint32_t* total_out, uint32_t* session = nullptr, uint32_t* resume = nullptr) {
     bool ok = false;
     xSemaphoreTake(s_ring_mux, portMAX_DELAY);
-    if (s_ring_count >= kRingCap) {
+    if (s_active.load() && s_ring_count >= kRingCap) {
         int start = s_ring_wpos;  // oldest sample
         int first = kRingCap - start;
         memcpy(s_window, &s_ring[start], first * sizeof(int16_t));
@@ -219,37 +251,42 @@ static bool SnapshotWindow(uint32_t* total_out) {
         ok = true;
     }
     if (total_out) *total_out = s_ring_total;
+    if (session) *session = s_session;
+    if (resume) *resume = s_resume_total;
     xSemaphoreGive(s_ring_mux);
     return ok;
 }
-
-void SetActive(bool active) { s_active.store(active); }
 
 static void DetectorTask(void*) {
     int votes_ring[kVoteWin] = {0};
     int vi = 0;
     int64_t last_dance_ms = -kCooldownMs;
-    // s_ring_total as of the last window we let vote (or the last pause). A window votes only
+    // s_ring_total as of the last window we let vote (or the last resume). A window votes only
     // once at least kMinFreshSamples of new audio have arrived past this mark, so a stalled
     // feed and the first poll after a resume can't vote on buffered or replayed samples.
     uint32_t last_total = 0;
+    uint32_t last_session = 0;
     auto clear_votes = [&]() { for (int i = 0; i < kVoteWin; ++i) votes_ring[i] = 0; vi = 0; };
     ESP_LOGI(TAG, "detector task running on core %d", xPortGetCoreID());
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(kPeriodMs));
-        // While a voice conversation is active, skip the heavy FFT + inference so we never
-        // contend with the audio pipeline, drop the vote history, and advance the fresh-audio
-        // mark so the first poll after resume still needs new samples before it can vote.
-        if (!s_active.load()) { clear_votes(); last_total = RingTotal(); continue; }
-        uint32_t total = 0;
-        if (!SnapshotWindow(&total)) continue;
+        if (!s_active.load()) continue;
+        uint32_t total, session, resume;
+        if (!SnapshotWindow(&total, &session, &resume)) continue;
+        if (session != last_session) {
+            clear_votes();
+            last_total = resume;
+            last_session = session;
+        }
         // A vote must be backed by genuinely new audio. If fewer than kMinFreshSamples arrived
         // since the last counted window, the ring is just replaying buffered samples (stalled
         // feed, or the first poll after a resume), so skip the window and clear the history.
         if ((total - last_total) < kMinFreshSamples) { clear_votes(); continue; }
         last_total = total;
         if (!ExtractFeatures(s_window, s_feat)) continue;
-#if SONG_RECORD
+
+#if CONFIG_STACKCHAN_SONG_RECORD
+        // Stream the feature map for training-data capture (see Kconfig help).
         {
             const int n = SONG_N_FRAMES * SONG_N_MELS;
             printf("SFEAT ");
@@ -257,6 +294,7 @@ static void DetectorTask(void*) {
             printf("\n");
         }
 #endif
+
         // Window RMS (raw int16 level) for the energy gate.
         int64_t acc = 0;
         for (int i = 0; i < SONG_WINDOW_SAMPLES; ++i) {
@@ -272,26 +310,28 @@ static void DetectorTask(void*) {
         // scores; skip the vote entirely so a dropped inference can't re-count it.
         if (cls < 0) continue;
         int cm = (int)s_output->data.int8[CLS_MUSIC] + 128;   // music score 0..256
-        int cs = (int)s_output->data.int8[CLS_SPEECH] + 128;
-        int co = (int)s_output->data.int8[CLS_OTHER] + 128;
+        int cs = (int)s_output->data.int8[CLS_SPEECH] + 128;  // speech score 0..256
 
-        // Music-ish = loud enough AND a confident music score that clearly wins over BOTH
-        // speech and other, so loud conversation (high speech) and noise bursts (high other)
-        // never count as music.
-        votes_ring[vi] = (loud && cm >= kMusicScore &&
-                          cm >= cs + kMusicMargin && cm >= co + kMusicMargin) ? 1 : 0;
+        // Music-ish = loud enough AND scores as music above the speech class (so loud
+        // conversation, which scores high on speech, never counts as music).
+        votes_ring[vi] = (loud && cm >= kMusicScore && cm > cs) ? 1 : 0;
         vi = (vi + 1) % kVoteWin;
         int votes = 0;
         for (int i = 0; i < kVoteWin; ++i) votes += votes_ring[i];
 
-        ESP_LOGI(TAG, "win: %-6s  music=%3d speech=%3d other=%3d  rms=%4d%s votes=%d/%d",
-                 cls >= 0 ? kClassNames[cls] : "?", cm, cs, co, rms,
-                 loud ? " " : "(q)", votes, kVoteWin);
+        // Per-window verdict at debug level (enable the "SongDet" tag to tune thresholds).
+        ESP_LOGD(TAG, "win=%-6s music=%3d rms=%4d%s votes=%d/%d",
+                 cls >= 0 ? kClassNames[cls] : "?", cm, rms, loud ? " " : "(q)", votes, kVoteWin);
 
         int64_t now = esp_timer_get_time() / 1000;
         if (votes >= kVotesToFire && (now - last_dance_ms) >= kCooldownMs) {
+            // An inference may have crossed a pause. Publish only for the same session.
+            xSemaphoreTake(s_ring_mux, portMAX_DELAY);
+            const bool valid = s_active.load() && session == s_session;
+            if (valid) s_want_dance.store(true);
+            xSemaphoreGive(s_ring_mux);
+            if (!valid) continue;
             ESP_LOGI(TAG, "music detected (%d/%d windows) -> dance", votes, kVoteWin);
-            s_want_dance.store(true);
             last_dance_ms = now;
             for (int i = 0; i < kVoteWin; ++i) votes_ring[i] = 0;  // reset after firing
         }
@@ -331,7 +371,7 @@ void PollDanceTrigger() {
 }
 
 void Start() {
-    ESP_LOGI(TAG, "starting song detector");
+    ESP_LOGI(TAG, "starting song detector (min_rms=%d)", kMinRms);
     if (!BuildInterpreter()) { ESP_LOGE(TAG, "interpreter init failed; detector disabled"); return; }
 
     s_ring_mux = xSemaphoreCreateMutex();
@@ -343,7 +383,10 @@ void Start() {
         return;
     }
 
-    RunSelfTest();
+    if (!RunSelfTest()) {
+        ESP_LOGE(TAG, "self-test FAILED: feature extractor or model mismatch; detector disabled");
+        return;
+    }
 
     // Low priority, pinned to core 1 (APP_CPU) so it never starves audio/main.
     // Small internal stack (all scratch is PSRAM) to minimize internal-RAM pressure.
@@ -351,3 +394,5 @@ void Start() {
 }
 
 }  // namespace song
+
+#endif  // CONFIG_STACKCHAN_SONG_DETECTOR

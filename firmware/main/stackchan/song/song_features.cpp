@@ -1,5 +1,9 @@
 #include "stackchan/song/song_features.h"
 
+#include "sdkconfig.h"
+
+#if CONFIG_STACKCHAN_SONG_DETECTOR
+
 #include <math.h>
 
 #include <esp_heap_caps.h>
@@ -175,3 +179,5 @@ bool ExtractFeatures(const int16_t* pcm, int8_t* out) {
 }
 
 }  // namespace song
+
+#endif  // CONFIG_STACKCHAN_SONG_DETECTOR
